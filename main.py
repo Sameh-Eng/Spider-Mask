@@ -16,6 +16,8 @@ from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.components.containers import landmark as landmark_module
 import numpy as np
 
+import masks
+
 WINDOW_NAME = "Spider-Mask"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
@@ -274,6 +276,11 @@ def open_webcam(camera_index: int = 0) -> cv2.VideoCapture:
 
 def main() -> int:
     model_paths = ensure_models()
+    mask_assets: dict[str, np.ndarray] = {
+        GESTURE_SPIDERMAN_MASK: masks.build_spiderman_mask(),
+        GESTURE_VENOM_MASK: masks.build_venom_mask(),
+        GESTURE_DEADPOOL_MASK: masks.build_deadpool_mask(),
+    }
 
     hand_options = vision.HandLandmarkerOptions(
         base_options=python.BaseOptions(
@@ -316,6 +323,8 @@ def main() -> int:
     start_ms = int(time.monotonic() * 1000)
     last_timestamp_ms = -1
     gesture_history: deque[str | None] = deque(maxlen=3)
+    mask_opacities: dict[str, float] = {name: 0.0 for name in mask_assets}
+    smoothed_face_affine: np.ndarray | None = None
 
     try:
         with (
@@ -342,15 +351,45 @@ def main() -> int:
                 hand_result = hand_landmarker.detect_for_video(mp_image, timestamp_ms)
                 face_result = face_landmarker.detect_for_video(mp_image, timestamp_ms)
                 pose_result = pose_landmarker.detect_for_video(mp_image, timestamp_ms)
-                _ = (face_result, pose_result)
-
-                draw_hand_skeletons(frame, hand_result)
+                _ = pose_result
 
                 frame_h, frame_w = frame.shape[:2]
                 raw_gesture = detect_active_gesture(hand_result, frame_w, frame_h)
                 gesture_history.append(raw_gesture)
                 top_gesture, count = Counter(gesture_history).most_common(1)[0]
                 active_gesture = top_gesture if count >= 2 else raw_gesture
+
+                for mask_name in mask_opacities:
+                    target_alpha = 1.0 if active_gesture == mask_name else 0.0
+                    new_alpha = mask_opacities[mask_name] + (
+                        target_alpha - mask_opacities[mask_name]
+                    ) * 0.35
+                    mask_opacities[mask_name] = 0.0 if new_alpha < 0.01 else new_alpha
+
+                if face_result.face_landmarks:
+                    face_anchors = masks.extract_face_anchors(
+                        face_result.face_landmarks[0], frame_w, frame_h
+                    )
+                    if face_anchors is not None:
+                        raw_affine = masks.compute_face_affine(face_anchors)
+                        if smoothed_face_affine is None:
+                            smoothed_face_affine = raw_affine
+                        else:
+                            smoothed_face_affine = (
+                                0.72 * raw_affine + 0.28 * smoothed_face_affine
+                            )
+                else:
+                    smoothed_face_affine = None
+
+                if smoothed_face_affine is not None:
+                    for mask_name, mask_bgra in mask_assets.items():
+                        opacity = mask_opacities[mask_name]
+                        if opacity > 0.0:
+                            masks.overlay_warped_mask(
+                                frame, mask_bgra, smoothed_face_affine, opacity=opacity
+                            )
+
+                draw_hand_skeletons(frame, hand_result)
                 draw_gesture_overlay(frame, active_gesture)
 
                 cv2.imshow(WINDOW_NAME, frame)
