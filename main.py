@@ -17,6 +17,7 @@ from mediapipe.tasks.python.components.containers import landmark as landmark_mo
 import numpy as np
 
 import masks
+import suit
 
 WINDOW_NAME = "Spider-Mask"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
@@ -281,6 +282,7 @@ def main() -> int:
         GESTURE_VENOM_MASK: masks.build_venom_mask(),
         GESTURE_DEADPOOL_MASK: masks.build_deadpool_mask(),
     }
+    suit_assets = suit.build_spiderman_suit_assets()
 
     hand_options = vision.HandLandmarkerOptions(
         base_options=python.BaseOptions(
@@ -324,7 +326,9 @@ def main() -> int:
     last_timestamp_ms = -1
     gesture_history: deque[str | None] = deque(maxlen=3)
     mask_opacities: dict[str, float] = {name: 0.0 for name in mask_assets}
+    suit_opacity = 0.0
     smoothed_face_affine: np.ndarray | None = None
+    smoothed_pose: np.ndarray | None = None
 
     try:
         with (
@@ -351,7 +355,6 @@ def main() -> int:
                 hand_result = hand_landmarker.detect_for_video(mp_image, timestamp_ms)
                 face_result = face_landmarker.detect_for_video(mp_image, timestamp_ms)
                 pose_result = pose_landmarker.detect_for_video(mp_image, timestamp_ms)
-                _ = pose_result
 
                 frame_h, frame_w = frame.shape[:2]
                 raw_gesture = detect_active_gesture(hand_result, frame_w, frame_h)
@@ -360,26 +363,61 @@ def main() -> int:
                 active_gesture = top_gesture if count >= 2 else raw_gesture
 
                 for mask_name in mask_opacities:
-                    target_alpha = 1.0 if active_gesture == mask_name else 0.0
+                    is_target = active_gesture == mask_name or (
+                        mask_name == GESTURE_SPIDERMAN_MASK
+                        and active_gesture == GESTURE_SPIDERMAN_SUIT
+                    )
+                    target_alpha = 1.0 if is_target else 0.0
                     new_alpha = mask_opacities[mask_name] + (
                         target_alpha - mask_opacities[mask_name]
                     ) * 0.35
                     mask_opacities[mask_name] = 0.0 if new_alpha < 0.01 else new_alpha
 
+                target_suit_alpha = (
+                    1.0 if active_gesture == GESTURE_SPIDERMAN_SUIT else 0.0
+                )
+                suit_opacity += (target_suit_alpha - suit_opacity) * 0.35
+                if suit_opacity < 0.01:
+                    suit_opacity = 0.0
+
+                if pose_result.pose_landmarks:
+                    raw_pose = suit.extract_pose_array(
+                        pose_result.pose_landmarks[0], frame_w, frame_h
+                    )
+                    if raw_pose is not None:
+                        if smoothed_pose is None:
+                            smoothed_pose = raw_pose
+                        else:
+                            smoothed_pose[:, :2] = (
+                                0.72 * raw_pose[:, :2] + 0.28 * smoothed_pose[:, :2]
+                            )
+                            smoothed_pose[:, 2:] = raw_pose[:, 2:]
+                else:
+                    smoothed_pose = None
+
+                face_anchors: np.ndarray | None = None
                 if face_result.face_landmarks:
                     face_anchors = masks.extract_face_anchors(
                         face_result.face_landmarks[0], frame_w, frame_h
                     )
-                    if face_anchors is not None:
-                        raw_affine = masks.compute_face_affine(face_anchors)
-                        if smoothed_face_affine is None:
-                            smoothed_face_affine = raw_affine
-                        else:
-                            smoothed_face_affine = (
-                                0.72 * raw_affine + 0.28 * smoothed_face_affine
-                            )
+                elif smoothed_pose is not None:
+                    face_anchors = suit.fallback_face_anchors_from_pose(smoothed_pose)
+
+                if face_anchors is not None:
+                    raw_affine = masks.compute_face_affine(face_anchors)
+                    if smoothed_face_affine is None:
+                        smoothed_face_affine = raw_affine
+                    else:
+                        smoothed_face_affine = (
+                            0.72 * raw_affine + 0.28 * smoothed_face_affine
+                        )
                 else:
                     smoothed_face_affine = None
+
+                if smoothed_pose is not None and suit_opacity > 0.0:
+                    suit.overlay_spiderman_suit(
+                        frame, smoothed_pose, suit_assets, opacity=suit_opacity
+                    )
 
                 if smoothed_face_affine is not None:
                     for mask_name, mask_bgra in mask_assets.items():
